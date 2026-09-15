@@ -5,8 +5,8 @@
 ## `prisma.ts` — one client for the whole process
 
 ```ts
-import { PrismaPg } from "@prisma/adapter-pg"
-import { PrismaClient } from "../generated/prisma/client.js"
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "../generated/prisma/client.js";
 
 try {
   process.loadEnvFile();
@@ -14,15 +14,15 @@ try {
   // no .env in production — the platform supplies the environment
 }
 
-const connectionString = process.env.DATABASE_URL
+const connectionString = process.env.DATABASE_URL;
 
 if (!connectionString) {
-  throw new Error("DATABASE_URL is not set")
+  throw new Error("DATABASE_URL is not set");
 }
 
-const adapter = new PrismaPg({ connectionString })
+const adapter = new PrismaPg({ connectionString });
 
-export const prisma = new PrismaClient({ adapter })
+export const prisma = new PrismaClient({ adapter });
 ```
 
 **`process.loadEnvFile()`.** Built into Node since 20.12: reads `.env` from the working directory and copies its lines into `process.env`. It throws if the file doesn't exist, which is exactly the situation in production, where the platform injects the variables directly and there is no file. The empty `catch` says "that's fine". This replaces the `dotenv` package.
