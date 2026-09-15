@@ -35,7 +35,7 @@ export const prisma = new PrismaClient({ adapter })
 
 **Where the generated client comes from.** `../generated/prisma/client.js` is written by `npx prisma generate` from `prisma/schema/` and is gitignored. A fresh clone must run `prisma generate` before the first build. This is the file that defines `prisma.movie.findMany(...)` and every type the services rely on.
 
-## `HttpError.ts` — the error we raise on purpose
+## `httpError.ts` — the error we raise on purpose
 
 ```ts
 export class HttpError extends Error {

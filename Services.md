@@ -29,7 +29,7 @@ export type Movie = MovieSummary & {
   runtime: number | null;
   genres: Genre[];
   cast: Actor[];
-};
+}
 ```
 
 These are the shapes the API promises the frontend. `MovieSummary & { ... }` is an **intersection**: `Movie` has every field of `MovieSummary` plus the listed ones. `string | null` is a **union**: the field is always present, and its value is a string or `null`.
@@ -55,28 +55,29 @@ A Prisma `select` is an object whose keys are column names and whose values are 
 
 ```ts
 export function listGenres(): Promise<Genre[]> {
-  return prisma.genre.findMany({ select: genreSelect, orderBy: { name: "asc" } });
+  return prisma.genre.findMany({ select: genreSelect, orderBy: { name: "asc" }});
 }
 ```
 
 `findMany` with no `where` returns every genre. `orderBy: { name: "asc" }` sorts them by name, A to Z.
 
-The function is not `async` because it doesn't `await` anything; it returns Prisma's promise as-is. For the caller, `async function f() { return await p; }` and `function f() { return p; }` behave the same.
+The function is not `async` because it doesn't `await` anything; it returns Prisma's promise as-is, and the `Promise<Genre[]>` annotation is satisfied by that. `async` is what makes `await` legal inside a function and wraps its return value in a promise; it is not what makes a function return one. For the caller, `async function f() { return await p; }` and `function f() { return p; }` behave the same.
 
 ### `browse` — one call, one row per genre
 
 ```ts
-export async function browse(): Promise<{ genre: Genre; movies: MovieSummary[] }[]> {
+export async function browse(): Promise<{genre: Genre; movies: MovieSummary[]}[]> {
   const genres = await prisma.genre.findMany({
     where: { movies: { some: {} } },
     select: {
       ...genreSelect,
-      movies: { select: movieSummarySelect, orderBy: [{ popularity: "desc" }, { id: "asc" }], take: 20 },
+      movies: { select: movieSummarySelect, orderBy: [{ popularity: "desc"}, { id: "asc"}],
+    take: 20},
     },
-    orderBy: { name: "asc" },
+    orderBy: { name: "asc" }
   });
 
-  return genres.map(({ movies, ...genre }) => ({ genre, movies }));
+  return genres.map(({ movies, ...genre}) => ({ genre, movies }));
 }
 ```
 
@@ -88,27 +89,25 @@ export async function browse(): Promise<{ genre: Genre; movies: MovieSummary[] }
 | `every: <condition>` | **all** of its movies match |
 | `none: <condition>` | **no** movie matches |
 
-The condition `{}` is empty, and an empty condition matches any row. So `some: {}` reads "has at least one movie, whichever it is".
-
-Today every genre has movies, so the filter changes nothing. It is there so a genre with zero movies never produces an empty row on the home page.
+The condition `{}` is empty, and an empty condition matches any row. So `some: {}` reads "has at least one movie, whichever it is". Today every genre has movies, so the filter changes nothing. It is there so a genre with zero movies never produces an empty row on the home page.
 
 **The nested `movies` select.** Inside `select`, a relation key can take its own `select`, `orderBy` and `take`. This is how one Prisma call returns each genre with its movies attached: each result row looks like `{ id, name, slug, movies: [{ id, title, posterUrl, releaseYear }, ...] }`. `take: 20` caps each genre's list at twenty. `orderBy` is an array because the sort has two keys: popularity descending, then `id` ascending as a tiebreaker (why the tiebreaker matters is under `listMovies`).
 
 **One call for the whole home page.** The nested select is what makes this a single `prisma.genre.findMany` rather than one query per genre, which is what the ticket asks for.
 
-**`genres.map(({ movies, ...genre }) => ({ genre, movies }))`.** Prisma returns each row flat: `{ id, name, slug, movies }`. The API promises `{ genre: { id, name, slug }, movies }`. The arrow function's parameter is a **destructuring pattern**: `{ movies, ...genre }` pulls `movies` out into its own variable and collects every remaining key (`id`, `name`, `slug`) into a new object called `genre`; that is the **rest** form of spread. The body then builds the row the API wants. One line, no loop, no temporary variables.
+**`genres.map(({ movies, ...genre}) => ({ genre, movies }))`.** Prisma returns each row flat: `{ id, name, slug, movies }`. The API promises `{ genre: { id, name, slug }, movies }`. The arrow function's parameter is a **destructuring pattern**: `{ movies, ...genre }` pulls `movies` out into its own variable and collects every remaining key (`id`, `name`, `slug`) into a new object called `genre`; that is the **rest** form of spread. The body then builds the row the API wants. One line, no loop, no temporary variables.
 
 ### `listMovies` — offset pagination
 
 ```ts
 export async function listMovies(genre: string | undefined, page: number, limit: number) {
-  const where = genre ? { genres: { some: { slug: genre } } } : {};
+  const where = genre ? { genres: { some: { slug: genre }}} : {};
 
   const [items, total] = await Promise.all([
     prisma.movie.findMany({
       where,
       select: movieSummarySelect,
-      orderBy: [{ popularity: "desc" }, { id: "asc" }],
+      orderBy: [{ popularity: "desc"}, {id: "asc"}],
       skip: (page - 1) * limit,
       take: limit,
     }),
@@ -125,7 +124,7 @@ export async function listMovies(genre: string | undefined, page: number, limit:
 
 **`skip` and `take`.** This is offset pagination: `skip` says how many rows to jump over, `take` how many to return. Page 1 skips 0, page 2 skips `limit`, page 3 skips `2 * limit`. `hasMore` is `page * limit < total`: after this page, `page * limit` rows have been handed out, and if that is still fewer than `total` there is another page. On the last full page (page 50 of 1,000 at 20 per page) it is `1000 < 1000`, false. A page past the end returns an empty `items` with `hasMore: false` rather than an error.
 
-**Why the `id` tiebreaker.** Many movies share the same popularity score. `ORDER BY popularity DESC` alone leaves Postgres free to return tied rows in any order, and it may pick a different order on the next query. With `OFFSET`, that means a film can appear on page 1 and again on page 2, or be skipped entirely. Adding `id ASC` as the second key makes the order total, so every query agrees. Verified: pages 1 and 2 of 50 share zero ids across repeated requests.
+**Why the `id` tiebreaker.** Many movies share the same popularity score. Sorting by popularity alone leaves Postgres free to return tied rows in any order, and it may pick a different order on the next query. With offset pagination, that means a film can appear on page 1 and again on page 2, or be skipped entirely. Adding `id: "asc"` as the second key makes the order total, so every query agrees. Verified: pages 1 and 2 of 50 share zero ids across repeated requests.
 
 **Why no transaction.** The count and the page could in theory see different data if a row were inserted between them. Nothing writes to the catalogue while the server runs, and for a page listing that is harmless anyway, so the simpler `Promise.all` wins over `$transaction`.
 
@@ -141,9 +140,9 @@ export async function getMovie(id: string): Promise<Movie | null> {
       backdropUrl: true,
       runtime: true,
       genres: { select: genreSelect, orderBy: { name: "asc" } },
-      actors: { select: { id: true, name: true, profileUrl: true }, orderBy: { name: "asc" } },
-    },
-  });
+      actors: { select: { id: true, name: true, profileUrl: true }, orderBy: { name: "asc" }},
+    }
+  })
 
   if (!movie) {
     return null;
