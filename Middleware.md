@@ -106,3 +106,43 @@ Whatever the status, an error body is always:
 ```
 
 `code` is a short machine-readable string a client can `switch` on; `message` is for a human reading the response. The `error` envelope means a client can test `if (body.error)` without looking at the status, and a successful payload can never be mistaken for a failure because it never has an `error` key.
+
+## `requireUser` — a gate on one route
+
+```ts
+function unauthenticated() {
+  return new HttpError(401, "UNAUTHENTICATED", "This endpoint needs a valid access token");
+}
+
+// Puts the caller's user id in res.locals.userId, or refuses the request. Every reason to
+// refuse looks the same from outside: a missing header tells an attacker as little as an
+// expired token does.
+export async function requireUser(req: Request, res: Response, next: NextFunction) {
+  const [scheme, token] = (req.get("authorization") ?? "").split(" ");
+
+  if (scheme !== "Bearer" || !token) {
+    next(unauthenticated());
+    return;
+  }
+
+  try {
+    const userId = await verifyAccessToken(token);
+    res.locals.userId = userId;
+    next();
+  } catch {
+    next(unauthenticated());
+  }
+}
+```
+
+**Route middleware, not app middleware.** `notFound` and `errorHandler` are registered with `app.use` and apply to everything. This one is passed as an argument to a single route, so it guards `/auth/me` and nothing else. The catalogue stays public because it was never given this handler.
+
+**`Authorization: Bearer <token>`.** The scheme name comes from RFC 6750: "bearer" means possession is the whole proof, which is why the token is short-lived. Splitting on a space and checking the scheme explicitly refuses a header with the right shape but the wrong scheme, such as `Basic`.
+
+**`req.get("authorization")`** is Express's case-insensitive header read. HTTP header names are case-insensitive and clients disagree about capitalisation, so reading `req.headers.Authorization` would work by luck.
+
+**Why the `try/catch` says nothing about which check failed.** `verifyAccessToken` throws for an expired token, a bad signature, a wrong issuer or audience, and a malformed string. Telling them apart would tell an attacker which part of a forged token to fix. One answer for all of them.
+
+**`res.locals` is the handoff.** It is an object Express creates per request and throws away with the response, so writing to it cannot leak into another request. The controller downstream reads `res.locals.userId` knowing only a verified signature could have put it there.
+
+**Why `next(err)` instead of `throw`.** Express 5 does forward a rejected promise from an async middleware, so throwing would work. Calling `next` with the error is explicit about the one thing this function does when it refuses, and matches `notFound` on the same page.

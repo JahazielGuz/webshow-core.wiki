@@ -120,3 +120,84 @@ The service receives `genre: string | undefined, page: number, limit: number`, a
 | `GET /movies/:id` | `getMovie` | `Movie`, or 404 |
 
 Every error, whatever the status, is `{ error: { code, message } }`.
+
+## `authRoutes.ts`
+
+```ts
+export const authRoutes = Router();
+
+authRoutes.post("/auth/register", authController.register);
+authRoutes.post("/auth/login", authController.login);
+authRoutes.post("/auth/refresh", authController.refresh);
+authRoutes.post("/auth/logout", authController.logout);
+authRoutes.get("/auth/me", requireUser, authController.me);
+
+// Where other services look for the public key, so they can verify an access token without
+// calling this service or sharing a secret with it
+authRoutes.get("/.well-known/jwks.json", authController.jwks);
+```
+
+**Why these are `POST` and the catalogue's are `GET`.** A GET is meant to be safe and repeatable: caches, prefetchers and browsers may replay one without being asked. Registering, signing in, refreshing and signing out all change state, and a password has no business in a URL where it would land in logs and history. `/auth/me` reads, so it is a GET.
+
+**The middleware argument.** `authRoutes.get("/auth/me", requireUser, authController.me)` registers two handlers for one path. Express runs them left to right and only reaches the controller if `requireUser` calls `next()`. This is how a single route is protected without the controller knowing anything about tokens.
+
+**`/.well-known/` is a reserved prefix** defined by RFC 8615: a fixed place where a client can look for metadata about a host without being told where it is. JWKS at `/.well-known/jwks.json` is the convention every off-the-shelf verifier already knows, which is the whole reason to use it.
+
+## `authController.ts`
+
+### The schemas
+
+```ts
+const credentials = z.object({
+  email: z.email().max(254),
+  // Long enough to be worth hashing, capped so nobody can post a megabyte to burn our CPU
+  password: z.string().min(8).max(200),
+});
+
+const registration = credentials.extend({
+  displayName: z.string().trim().min(1).max(60),
+});
+
+const refreshBody = z.object({
+  refreshToken: z.string().min(1),
+});
+```
+
+**`.extend()`** builds the registration schema from the credentials one, so email and password rules are written once and cannot drift apart.
+
+**The maximum on password is a denial-of-service control.** Argon2 deliberately costs memory and time, so an endpoint that hashes whatever arrives will happily hash a one-megabyte string on every request. 254 on email is the longest address SMTP permits.
+
+**`.trim()` inside the schema** means the parsed value is already trimmed when the controller reads it, so a name of three spaces fails `min(1)` rather than being stored as blank.
+
+### The handlers
+
+```ts
+export async function register(req: Request, res: Response) {
+  const { email, password, displayName } = registration.parse(req.body);
+  const result = await authService.register(email, password, displayName);
+  res.status(201).json(result);
+}
+
+export async function logout(req: Request, res: Response) {
+  const { refreshToken } = refreshBody.parse(req.body);
+  await authService.logout(refreshToken);
+  res.status(204).end();
+}
+
+export async function me(_req: Request, res: Response) {
+  const user = await authService.findUser(res.locals.userId);
+
+  // The token verified but its user is gone, so the token is worthless
+  if (user === null) {
+    throw new HttpError(401, "UNAUTHENTICATED", "Please sign in again");
+  }
+
+  res.json({ user });
+}
+```
+
+**`201` for register, `204` for logout.** 201 says a resource was created; 204 says "done, and there is deliberately no body", which is why it ends with `.end()` rather than `.json()`.
+
+**`me` reads `res.locals.userId`, never `req.body` or a param.** `res.locals` is Express's per-request scratch space, and the only thing that writes this field is `requireUser` after a signature check. A controller that read the id from the request would let anyone ask about anyone.
+
+**Why `me` can still answer 401.** A valid signature proves the token was minted here and has not expired. It does not prove the account still exists, because the token was signed before the row was deleted. The database has the final say.

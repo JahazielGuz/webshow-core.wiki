@@ -171,3 +171,195 @@ export async function getMovie(id: string): Promise<Movie | null> {
 - **Concurrent independent queries** with `Promise.all`.
 - **Destructuring with rest** to reshape rows without loops.
 - **Services return data; controllers pick status codes.**
+
+## The auth tables
+
+```prisma
+model User {
+  id String @id @default(uuid(7)) @db.Uuid
+  email String @unique
+  passwordHash String
+  displayName String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sessions Session[]
+}
+```
+
+```prisma
+// One row per refresh token. Only the token's SHA-256 is stored, so a leaked row cannot be
+// replayed as a login, and a row can be revoked to end a session before its token expires.
+model Session {
+  id String @id @default(uuid(7)) @db.Uuid
+  tokenHash String @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+
+  userId String @db.Uuid
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+```
+
+**`@unique` on email is the real guard against duplicate accounts**, not any check in the code. A unique index is enforced by Postgres inside the transaction, so two requests arriving in the same millisecond cannot both succeed. Application-level checks cannot promise that.
+
+**`tokenHash @unique`** does double duty: it prevents a collision from ever mattering, and it gives the lookup on every refresh an index to use.
+
+**`revokedAt DateTime?` rather than deleting the row.** A deleted row and a row that never existed are indistinguishable, and the difference is the whole of reuse detection: presenting a token that was revoked is evidence of theft, while presenting an unknown one is just wrong. Keeping the row keeps the evidence.
+
+**`onDelete: Cascade`** means deleting a user takes their sessions with them, enforced by a foreign key in the database rather than by remembering to do it in code.
+
+**`@@index([userId])`** exists because reuse detection revokes every session *for a user*, which is a query by `userId` rather than by the primary key.
+
+## `authService.ts`, function by function
+
+### Errors that give nothing away
+
+```ts
+// One message for a wrong password and for an address with no account, so this endpoint cannot
+// be used to find out who is registered
+function invalidCredentials() {
+  return new HttpError(401, "INVALID_CREDENTIALS", "That email and password do not match");
+}
+```
+
+If a wrong password said "wrong password" and an unknown address said "no such account", anyone could feed a list of emails to the endpoint and learn which ones are registered. That is a privacy leak on its own, and a list of confirmed addresses for a credential-stuffing run. One message, one code, one status.
+
+### `register` — racing the index instead of checking first
+
+```ts
+function isDuplicateEmail(error: unknown): boolean {
+  return (
+    typeof error === "object" && error !== null && "code" in error && error["code"] === "P2002"
+  );
+}
+
+export async function register(
+  email: string,
+  password: string,
+  displayName: string,
+): Promise<AuthResult> {
+  const passwordHash = await hashPassword(password);
+
+  try {
+    const user = await prisma.user.create({
+      data: { email: email.trim().toLowerCase(), passwordHash, displayName },
+      select: userSelect,
+    });
+
+    const tokens = await issueTokens(user.id);
+
+    return { user, ...tokens };
+  } catch (error) {
+    if (isDuplicateEmail(error)) {
+      throw new HttpError(409, "EMAIL_TAKEN", "That email already has an account");
+    }
+
+    throw error;
+  }
+}
+```
+
+**Why there is no "is this email taken?" query.** Checking and then inserting is two steps with a gap between them, and two requests can both pass the check before either inserts. The insert would then fail with a database error and the visitor would see a 500. Letting the insert run and catching Postgres's unique violation closes the gap, because the database decides. This is the **optimistic** version of the same rule the schema states.
+
+**`P2002` is Prisma's code for a unique constraint violation.** The guard narrows `unknown` step by step, `typeof`, `!== null`, `"code" in error`, because the thrown value could be anything. `throw error` at the end matters: only the duplicate is translated, and every other failure keeps its identity instead of being reported as a taken email.
+
+**`email.trim().toLowerCase()`** happens here so that one place decides what an address means. Addresses are case-insensitive in practice, and storing them lowered makes the unique index agree with that.
+
+**The hash is computed before the `try`.** It is the slow part, around fifty milliseconds, and it has nothing to do with the database. Keeping it outside makes the `try` cover exactly the statement whose failure is being interpreted.
+
+### `login` — and why a failure still hashes
+
+```ts
+export async function login(email: string, password: string): Promise<AuthResult> {
+  const user = await prisma.user.findUnique({ where: { email: email.trim().toLowerCase() } });
+
+  if (user === null) {
+    // Hash anyway, so an address with no account does not answer measurably faster than one
+    // with a wrong password
+    await hashPassword(password);
+    throw invalidCredentials();
+  }
+
+  const matches = await verifyPassword(user.passwordHash, password);
+
+  if (!matches) {
+    throw invalidCredentials();
+  }
+
+  const tokens = await issueTokens(user.id);
+  ...
+}
+```
+
+**The wasted hash is the point.** Identical messages are not enough if the two paths take different amounts of time: an unknown address would return in a few milliseconds while a real one spends fifty in argon2, and that gap is measurable over a network. Hashing a throwaway value puts the same work on both paths. This is a **timing side channel**, and it is the kind of detail an interviewer asks about after you say "we return the same error".
+
+**This is the one query that does not use `userSelect`.** It needs `passwordHash`, which no response is ever allowed to contain, so the returned user is rebuilt field by field for the caller rather than spread.
+
+### `refresh` — rotation, and what a reused token means
+
+```ts
+export async function refresh(token: string): Promise<TokenPair> {
+  const session = await prisma.session.findUnique({ where: { tokenHash: hashRefreshToken(token) } });
+
+  if (session === null || session.expiresAt <= new Date()) {
+    throw invalidRefreshToken();
+  }
+
+  if (session.revokedAt !== null) {
+    // This token was already exchanged, so the copy being presented now was probably stolen.
+    // End every session the user has and make them sign in again.
+    await prisma.session.updateMany({
+      where: { userId: session.userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+
+    throw invalidRefreshToken();
+  }
+
+  await prisma.session.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+
+  const tokens = await issueTokens(session.userId);
+
+  return tokens;
+}
+```
+
+**Rotation.** Each refresh token is spent on first use and replaced. A token that leaks is therefore only useful until the legitimate holder next refreshes.
+
+**Reuse detection is what rotation is for.** If a spent token turns up again, two parties hold it: the real user and whoever copied it. There is no way to tell which one is calling, so the safe move is to end every session that user has. They sign in again; the thief is left with nothing. Without this step, rotation alone would quietly hand the thief a fresh token.
+
+**The lookup hashes the presented token** rather than storing it, so this query is also the proof that the plaintext is never in the database.
+
+### `logout` — `updateMany` for a reason
+
+```ts
+export async function logout(token: string): Promise<void> {
+  await prisma.session.updateMany({
+    where: { tokenHash: hashRefreshToken(token), revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+```
+
+`update` throws when nothing matches; `updateMany` updates zero rows and returns. Signing out with a token that was already revoked, or was never real, is not a failure the caller can act on, so the endpoint answers 204 either way. **Idempotence**: the second call leaves the world exactly as the first did.
+
+### `issueTokens` — the private half
+
+```ts
+async function issueTokens(userId: string): Promise<TokenPair> {
+  const accessToken = await signAccessToken(userId);
+  const refresh = createRefreshToken();
+
+  await prisma.session.create({
+    data: { userId, tokenHash: refresh.tokenHash, expiresAt: refresh.expiresAt },
+  });
+
+  return { accessToken, refreshToken: refresh.token, expiresIn: ACCESS_TOKEN_SECONDS };
+}
+```
+
+Not exported: registering, signing in and refreshing all end the same way, and that sameness is worth one function. It is the only place a `Session` row is created, so "every refresh token in the database was minted here" is true by construction.
